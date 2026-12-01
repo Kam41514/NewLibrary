@@ -1,728 +1,1130 @@
-local HttpService = game:GetService("HttpService")
+local cloneref = (cloneref or clonereference or function(instance: any)
+    return instance
+end)
+local clonefunction = (clonefunction or copyfunction or function(func) 
+    return func 
+end)
 
-local ConfigManager = {}
+local HttpService: HttpService = cloneref(game:GetService("HttpService"))
 
-ConfigManager.Library = nil
-ConfigManager.Folder = "MoonHub"
-ConfigManager.ConfigExtension = ".json"
-ConfigManager.CurrentConfig = "Default"
-ConfigManager.AutoSave = false
-ConfigManager.AutoSaveName = "Default"
-ConfigManager.AutoSaveInterval = 60
-ConfigManager._AutoSaveRunning = false
+--// Fix is_____ functions for shitsploits, those functions should never error, only return a boolean. (why is this still a problem in the big 2026)
+local isfolder, isfile, listfiles = isfolder, isfile, listfiles
+local isfolder_copy, isfile_copy, listfiles_copy = clonefunction(isfolder), clonefunction(isfile), clonefunction(listfiles)
+local isfolder_success, isfolder_error = pcall(function() return isfolder_copy("test" .. tostring(math.random(1000000, 9999999))) end)
 
-ConfigManager.Parser = {
-    Toggles = {},
-    Options = {},
-    Inputs = {},
-    Sliders = {},
-}
+if isfolder_success == false or typeof(isfolder_error) ~= "boolean" then
+    isfolder = function(folder)
+        local success, data = pcall(isfolder_copy, folder)
+        return (if success then data else false)
+    end
 
-local function CanUseFileSystem()
-    return type(isfolder) == "function"
-        and type(makefolder) == "function"
-        and type(writefile) == "function"
-        and type(readfile) == "function"
-        and type(isfile) == "function"
-        and type(delfile) == "function"
+    isfile = function(file)
+        local success, data = pcall(isfile_copy, file)
+        return (if success then data else false)
+    end
+
+    listfiles = function(folder)
+        local success, data = pcall(listfiles_copy, folder)
+        return (if success then data else {})
+    end
 end
 
-local function EnsureFolder(Folder)
-    if not CanUseFileSystem() then
+--// Save Manager
+local SaveManager = {
+    Library = nil,
+
+    Folder = "ObsidianLibSettings",
+    SubFolder = "",
+
+    Ignore = {},
+    LoadingOrder = {},
+    UseLoadingOrder = false,
+
+    AutoloadConfig = nil
+}
+
+function SaveManager:SetLibrary(Library)
+    SaveManager.Library = Library
+end
+
+--// Element Parser \\--
+local SpecialValueParser = {
+    UDim2 = {
+        Encode = function(Value: UDim2)
+            return {
+                X = { Scale = Value.X.Scale, Offset = Value.X.Offset },
+                Y = { Scale = Value.Y.Scale, Offset = Value.Y.Offset }
+            }
+        end,
+
+        Decode = function(Data: any)
+            local DataType = typeof(Data)
+            if DataType == "table" then
+                return UDim2.new(Data.X.Scale, Data.X.Offset, Data.Y.Scale, Data.Y.Offset)
+            elseif DataType == "UDim2" then
+                return Data
+            end
+
+            return nil
+        end
+    }
+}
+
+local ElementParser = {}; do
+    local function CreateParser(
+        ElementType: string, 
+        LibaryIndex: string, 
+        
+        Save: (string, any, ...any) -> any, 
+        Load: (any?, any) -> any,
+        CustomElementFetcher: boolean?
+    )
+        ElementParser[ElementType] = { 
+            Save = function(Index: string, Element: any, ...)
+                local Data = Save(Index, Element, ...)
+                Data.type = ElementType
+                Data.idx = Index
+
+                return Data
+            end, 
+
+            Load = function(Index: string?, Data: any)
+                if CustomElementFetcher == true then
+                    return Load(nil, Data)
+                end
+
+                local Elements = SaveManager.Library and SaveManager.Library[LibaryIndex]
+                local Element = Elements and Elements[Index]
+                return Load(Element, Data)
+            end
+        }
+    end
+
+    CreateParser(
+        "Toggle", "Toggles",
+        function(Index: string, Toggle: any)
+            return { value = Toggle.Value }
+        end,
+        function(Element: any?, Data: any)
+            if not Element then return end
+            if Element.Value == Data.value then
+                Element:RunChanged()
+                return
+            end
+            
+            Element:SetValue(Data.value)
+        end
+    )
+
+    CreateParser(
+        "Slider", "Options",
+        function(Index: string, Slider: any)
+            return { value = tostring(Slider.Value) }
+        end,
+        function(Element: any?, Data: any)
+            if not Element then return end
+            if Element.Value == Data.value then
+                Element:RunChanged()
+                return
+            end
+
+            Element:SetValue(Data.value)
+        end
+    )
+
+    CreateParser(
+        "Dropdown", "Options",
+        function(Index: string, Dropdown: any)
+            return { value = Dropdown.Value, multi = Dropdown.Multi }
+        end,
+        function(Element: any?, Data: any)
+            if not Element then return end
+            if Element.Value == Data.value then
+                Element:RunChanged()
+                return
+            end
+            
+            Element:SetValue(Data.value)
+        end
+    )
+
+    CreateParser(
+        "ColorPicker", "Options",
+        function(Index: string, ColorPicker: any)
+            return { value = ColorPicker.Value:ToHex(), transparency = ColorPicker.Transparency }
+        end,
+        function(Element: any?, Data: any)
+            if not Element then return end
+            
+            Element:SetValueRGB(Color3.fromHex(Data.value), Data.transparency)
+        end
+    )
+
+    CreateParser(
+        "KeyPicker", "Options",
+        function(Index: string, KeyPicker: any)
+            return { mode = KeyPicker.Mode, key = KeyPicker.Value, modifiers = KeyPicker.Modifiers, toggled = KeyPicker.Toggled }
+        end,
+        function(Element: any?, Data: any)
+            if not Element then return end
+            
+            Element:SetValue({ Data.key, Data.mode, Data.modifiers })
+            if Data.mode == "Toggle" and Data.toggled ~= nil then
+                Element.Toggled = Data.toggled
+                Element:Update()
+            end
+        end
+    )
+
+    CreateParser(
+        "Input", "Options",
+        function(Index: string, Input: any)
+            return { text = Input.Value }
+        end,
+        function(Element: any?, Data: any)
+            if not Element then return end
+            if typeof(Data.text) ~= "string" then return end
+
+            if Element.Value == Data.text then
+                Element:RunChanged()
+                return
+            end
+
+            Element:SetValue(Data.text)
+        end
+    )
+
+    CreateParser(
+        "Groupbox", "Tabs",
+        function(Index: string, Groupbox: any, TabIndex: string)
+            return {
+                tabIdx = TabIndex,
+                collapsed = Groupbox.Collapsed,
+                poppedOut = Groupbox.PoppedOut == true,
+                popoutPos = if Groupbox.PoppedOut and Groupbox.PopOutFloat then SpecialValueParser.UDim2.Encode(Groupbox.PopOutFloat.Position) else nil,
+            }
+        end,
+        function(_, Data: any)
+            local TabIndex, Index = Data.tabIdx, Data.idx
+            if typeof(TabIndex) ~= "string" or typeof(Index) ~= "string" then return end
+
+            local Tabs = SaveManager.Library and SaveManager.Library.Tabs
+            local Tab = Tabs and Tabs[TabIndex]
+            if not Tab then return end
+
+            local Groupbox = Tab.Groupboxes[Index]
+            if not Groupbox then return end
+
+            --// Collapsed
+            if Groupbox.Collapsed ~= Data.collapsed then
+                Groupbox:SetCollapsed(Data.collapsed == true)
+            end
+
+            --// Popout
+            if Groupbox.PopOutEnabled then
+                if Data.poppedOut == true then
+                    local Position = SpecialValueParser.UDim2.Decode(Data.popoutPos)
+                    Groupbox:SetPoppedOut(true, Position)
+                elseif Groupbox.PoppedOut then
+                    Groupbox:SetPoppedOut(false)
+                end
+            end
+        end,
+        true
+    )
+
+    CreateParser(
+        "Tabbox", "Tabs",
+        function(Index: string, Tabbox: any, TabIndex: string)
+            return {
+                tabIdx = TabIndex,
+                poppedOut = Tabbox.PoppedOut == true,
+                popoutPos = if Tabbox.PoppedOut and Tabbox.PopOutFloat then SpecialValueParser.UDim2.Encode(Tabbox.PopOutFloat.Position) else nil,
+            }
+        end,
+        function(_, Data: any)
+            local TabIndex, Index = Data.tabIdx, Data.idx
+            if typeof(TabIndex) ~= "string" or typeof(Index) ~= "string" then return end
+
+            local Tabs = SaveManager.Library and SaveManager.Library.Tabs
+            local Tab = Tabs and Tabs[TabIndex]
+            if not Tab then return end
+
+            local Tabbox = Tab.Tabboxes and Tab.Tabboxes[Index]
+            if not Tabbox then return end
+
+            --// Popout
+            if Tabbox.PopOutEnabled then
+                if Data.poppedOut == true then
+                    local Position = SpecialValueParser.UDim2.Decode(Data.popoutPos)
+                    Tabbox:SetPoppedOut(true, Position)
+                elseif Tabbox.PoppedOut then
+                    Tabbox:SetPoppedOut(false)
+                end
+            end
+        end,
+        true
+    )
+end
+
+--// Helpers \\--
+local function Trim(Text: string)
+    return Text:match("^%s*(.-)%s*$")
+end
+
+local function IsStringEmpty(String: string): boolean
+    return if typeof(String) == "string" then Trim(String) == "" else true
+end
+
+local function IsValidFolderPath(Name: string): boolean
+    return typeof(Name) == "string" and (
+        Trim(Name) ~= "" and 
+        not Name:match("^%s*$") and 
+        not Name:find('[<>:"|%?%*%z]')
+    )
+end
+
+--// Folder helper \\--
+local function SplitPath(Path: string): {string}
+    local Result = {}
+    local Current = ""
+
+    for Part in string.gmatch(Path, "[^/]+") do
+        Current = if Current == "" then Part else (Current .. "/" .. Part)
+        table.insert(Result, Current)
+    end
+
+    return Result
+end
+
+local function GetFolderPath(): false | string
+    if IsStringEmpty(SaveManager.Folder) then
         return false
     end
 
-    if not isfolder(Folder) then
-        pcall(function()
-            makefolder(Folder)
+    return string.format("%s/settings", SaveManager.Folder)
+end
+
+local function GetSubFolderPath(): false | string
+    if IsStringEmpty(SaveManager.Folder) or IsStringEmpty(SaveManager.SubFolder) then
+        return false
+    end
+
+    return string.format("%s/settings/%s", SaveManager.Folder, SaveManager.SubFolder)
+end
+
+local function GetCurrentSettingsPath(): false | string
+    local SubFolderPath = GetSubFolderPath()
+    return if SubFolderPath == false then GetFolderPath() else SubFolderPath
+end
+
+--// Files helper \\--
+local function GetConfigPath(ConfigName: string): false | string
+    local CurrentSettingsPath = GetCurrentSettingsPath()
+    return if CurrentSettingsPath == false then false else string.format("%s/%s.json", CurrentSettingsPath, ConfigName)
+end
+
+local function DoesConfigExist(ConfigName: string): boolean
+    local ConfigPath = GetConfigPath(ConfigName)
+    return if ConfigPath == false then false else isfile(ConfigPath)
+end
+
+local function GetAutoloadPath(): false | string
+    local CurrentSettingsPath = GetCurrentSettingsPath()
+    return if CurrentSettingsPath == false then false else string.format("%s/autoload.txt", CurrentSettingsPath)
+end
+
+--// Indexes \\--
+function SaveManager:SetLoadingOrder(Enabled: boolean, Order: {string}?)
+    SaveManager.UseLoadingOrder = Enabled == true
+    SaveManager.LoadingOrder = typeof(Order) == "table" and Order or SaveManager.LoadingOrder
+end
+
+function SaveManager:SetIgnoreIndexes(Indexes: {string}?)
+    assert(typeof(Indexes) == "table", "Expected table, got " .. typeof(Indexes))
+
+    for _, Index in Indexes do
+        SaveManager.Ignore[Index] = true
+    end
+end
+
+function SaveManager:IgnoreThemeSettings()
+    SaveManager:SetIgnoreIndexes({
+        "BackgroundColor", "MainColor", "AccentColor", "OutlineColor", "FontColor", "FontFace", "BackgroundImage",
+        "ThemeManager_ThemeList", "ThemeManager_CustomThemeList", "ThemeManager_CustomThemeName", "ThemeManager_ThemeJSON"
+    })
+end
+
+--// Folders \\--
+function SaveManager:GetPaths(): {string}
+    local SubFolderPath = GetSubFolderPath()
+    if SubFolderPath == false then
+        local FolderPath = GetFolderPath()
+        return if FolderPath == false then {} else SplitPath(FolderPath)
+    end
+
+    return SplitPath(SubFolderPath)
+end
+
+function SaveManager:BuildFolderTree(SkipWhenCreated: boolean?)
+    local Paths = SaveManager:GetPaths()
+    if #Paths == 0 then
+        return false
+    end
+
+    if SkipWhenCreated == true then
+        if isfolder(Paths[1]) then
+            return true
+        end
+    end
+
+    for _, Path in Paths do
+        if isfolder(Path) then continue end
+        
+        makefolder(Path)
+    end
+
+    return true
+end
+
+function SaveManager:CheckFolderTree()
+    return SaveManager:BuildFolderTree(true)
+end
+
+function SaveManager:CheckSubFolder(CreateFolder: boolean)
+    local SubFolderPath = GetSubFolderPath()
+    if SubFolderPath == false then
+        return false
+    end
+
+    local FolderExists = isfolder(SubFolderPath)
+    if not CreateFolder then
+        return FolderExists
+    end
+
+    makefolder(SubFolderPath)
+    return true
+end
+
+function SaveManager:SetFolder(Folder: string)
+    assert(IsValidFolderPath(Folder), "Invalid path provided")
+
+    SaveManager.Folder = Folder
+    SaveManager:BuildFolderTree()
+end
+
+function SaveManager:SetSubFolder(SubFolder: string)
+    assert(IsValidFolderPath(SubFolder), "Invalid path provided")
+
+    SaveManager.SubFolder = SubFolder
+    SaveManager:BuildFolderTree()
+end
+
+--// Config Management \\--
+function SaveManager:RefreshConfigList()
+    local SettingsPath = GetCurrentSettingsPath()
+    if SettingsPath == false then
+        return {}
+    end
+
+    pcall(makefolder, SettingsPath)
+    local SuccessList, Files = pcall(listfiles, SettingsPath)
+    if not (SuccessList and typeof(Files) == "table") then
+        SaveManager.Library:Notify(string.format("Failed to load config list: %s", tostring(Files)))
+        return {}
+    end
+
+    local FileNames = {}
+    for _, FilePath in Files do
+        local RawFileName = FilePath:match("(.+)%..+$")
+        if not RawFileName then continue end
+
+        local Position = RawFileName:gsub("\\", "/"):find("/[^/]*$")
+        local FileName = Position and RawFileName:sub(Position + 1) or RawFileName
+        if not FileName or FileName == "autoload" then continue end
+
+        table.insert(FileNames, FileName)
+    end
+
+    return FileNames
+end
+
+function SaveManager:SaveJSON(ConfigName)
+    local Library = SaveManager.Library
+    local IgnoreIndexes = SaveManager.Ignore
+    local CurrentData = {
+        timestamp = os.date("%d.%m.%Y %H:%M:%S"),
+        name = ConfigName or "",
+
+        objects = {},
+        keybindMenu = nil,
+    }
+
+    if Library.KeybindFrame then
+        local Hidden = {}
+        for Index, Option in Library.Options do
+            if Option.Type == "KeyPicker" and Option.NoUI ~= true and Option.MenuVisible == false then
+                Hidden[Index] = true
+            end
+        end
+
+        local KeybindMenu = Library.KeybindMenu
+        local SettingsPosition = nil
+        if KeybindMenu and KeybindMenu.SettingsFrame then
+            SettingsPosition = SpecialValueParser.UDim2.Encode(KeybindMenu.SettingsFrame.Position)
+        end
+
+        CurrentData.keybindMenu = {
+            visible = Library.KeybindFrame.Visible,
+            position = SpecialValueParser.UDim2.Encode(Library.KeybindFrame.Position),
+            collapsed = if KeybindMenu then KeybindMenu.Collapsed == true else false,
+            settingsOpen = false,
+            settingsPosition = SettingsPosition,
+            hidden = Hidden,
+        }
+    end
+
+    --// Toggles
+    for Index, Toggle in Library.Toggles do
+        if not Toggle.Type then continue end
+        if IgnoreIndexes[Index] then continue end
+
+        local Parser = ElementParser[Toggle.Type]
+        if not Parser then continue end
+
+        table.insert(CurrentData.objects, Parser.Save(Index, Toggle))
+    end
+
+    --// Options
+    for Index, Option in Library.Options do
+        if not Option.Type then continue end
+        if IgnoreIndexes[Index] then continue end
+
+        local Parser = ElementParser[Option.Type]
+        if not Parser then continue end
+
+        table.insert(CurrentData.objects, Parser.Save(Index, Option))
+    end
+
+    --// Groupboxes, Tabboxes
+    for TabIndex, Tab in Library.Tabs do
+        if Tab.Groupboxes then
+            for Index, Groupbox in Tab.Groupboxes do
+                if typeof(Index) ~= "string" or IgnoreIndexes[Index] then continue end
+
+                local Parser = ElementParser.Groupbox
+                if not Parser then continue end
+
+                table.insert(CurrentData.objects, Parser.Save(Index, Groupbox, TabIndex))
+            end
+        end
+
+        if Tab.Tabboxes then
+            for Index, Tabbox in Tab.Tabboxes do
+                if typeof(Index) ~= "string" or IgnoreIndexes[Index] then continue end
+
+                local Parser = ElementParser.Tabbox
+                if not Parser then continue end
+
+                table.insert(CurrentData.objects, Parser.Save(Index, Tabbox, TabIndex))
+            end
+        end
+    end
+
+    local SuccessEncode, EncodedData = pcall(HttpService.JSONEncode, HttpService, CurrentData)
+    if not SuccessEncode then
+        return "", false, "Failed to encode data"
+    end
+
+    return EncodedData, true
+end
+
+function SaveManager:Save(ConfigName: string): (boolean, string?)
+    if IsStringEmpty(ConfigName) then
+        return false, "Invalid config name provided"
+    end
+
+    if string.lower(ConfigName) == "autoload" then
+        return false, "Invalid config name provided"
+    end
+
+    local ConfigPath = GetConfigPath(ConfigName)
+    if ConfigPath == false then
+        return false, "Invalid config name provided"
+    end
+
+    SaveManager:CheckFolderTree()
+
+    local EncodedData, SuccessEncode, EncodeErrorMessage = SaveManager:SaveJSON(ConfigName)
+    if not SuccessEncode then
+        return false, EncodeErrorMessage
+    end
+
+    local SuccessWrite, ErrorMessage = pcall(writefile, ConfigPath, EncodedData)
+    if not SuccessWrite then
+        return false, "Failed to write config file: " .. tostring(ErrorMessage)
+    end
+
+    return true
+end
+
+function SaveManager:LoadJSON(Content: string)
+    if IsStringEmpty(Content) then
+        return false, "No JSON provided"
+    end
+
+    local SuccessDecode, Decoded = pcall(HttpService.JSONDecode, HttpService, Content)
+    if not SuccessDecode or typeof(Decoded) ~= "table" or typeof(Decoded.objects) ~= "table" then
+        return false, "Failed to decode config data"
+    end
+
+    local Library = SaveManager.Library
+    local LoadingOrder = SaveManager.LoadingOrder
+    local IgnoreIndexes = SaveManager.Ignore
+
+    if SaveManager.UseLoadingOrder == true and typeof(LoadingOrder) == "table" then
+        table.sort(Decoded.objects, function(a, b)
+            local aIndex = table.find(LoadingOrder, a.type) or math.huge
+            local bIndex = table.find(LoadingOrder, b.type) or math.huge
+            return aIndex < bIndex
         end)
     end
 
-    return isfolder(Folder)
-end
+    --// Keybind Menu
+    if Library.KeybindFrame and typeof(Decoded.keybindMenu) == "table" then
+        local KeybindFrameData = Decoded.keybindMenu
+        local IsVisible = KeybindFrameData.visible == true
+        local Position = SpecialValueParser.UDim2.Decode(KeybindFrameData.position)
 
-local function Encode(Data)
-    local Success, Result = pcall(function()
-        return HttpService:JSONEncode(Data)
-    end)
+        Library.KeybindFrame.Visible = IsVisible
+        Library.KeybindFrame.Position = Position or Library.KeybindFrame.Position
 
-    if Success then
-        return Result
-    end
-
-    return nil
-end
-
-local function Decode(Data)
-    local Success, Result = pcall(function()
-        return HttpService:JSONDecode(Data)
-    end)
-
-    if Success then
-        return Result
-    end
-
-    return nil
-end
-
-local function CleanName(Name)
-    Name = tostring(Name or "")
-    Name = Name:gsub("[<>:\"/\\|%?%*]", "")
-    Name = Name:gsub("%c", "")
-    Name = Name:gsub("^%s+", "")
-    Name = Name:gsub("%s+$", "")
-
-    if Name == "" then
-        Name = "Default"
-    end
-
-    return Name
-end
-
-local function GetConfigPath(Name)
-    return ConfigManager.Folder
-        .. "/"
-        .. CleanName(Name)
-        .. ConfigManager.ConfigExtension
-end
-
-function ConfigManager:SetLibrary(Library)
-    self.Library = Library
-    return self
-end
-
-function ConfigManager:SetFolder(Folder)
-    self.Folder = tostring(Folder or "MoonHub")
-    EnsureFolder(self.Folder)
-    return self
-end
-
-function ConfigManager:RegisterToggle(Key, Toggle)
-    if Key and Toggle then
-        self.Parser.Toggles[tostring(Key)] = Toggle
-    end
-end
-
-function ConfigManager:RegisterOption(Key, Option)
-    if Key and Option then
-        self.Parser.Options[tostring(Key)] = Option
-    end
-end
-
-function ConfigManager:RegisterInput(Key, Input)
-    if Key and Input then
-        self.Parser.Inputs[tostring(Key)] = Input
-    end
-end
-
-function ConfigManager:RegisterSlider(Key, Slider)
-    if Key and Slider then
-        self.Parser.Sliders[tostring(Key)] = Slider
-    end
-end
-
-function ConfigManager:Refresh()
-    if not self.Library then
-        return self
-    end
-
-    if self.Library.Toggles then
-        for Key, Toggle in pairs(self.Library.Toggles) do
-            self:RegisterToggle(Key, Toggle)
+        local KeybindMenuToggle = Library.Options and Library.Options.KeybindMenuOpen
+        if KeybindMenuToggle then
+            KeybindMenuToggle:SetValue(IsVisible)
         end
-    end
 
-    if self.Library.Options then
-        for Key, Option in pairs(self.Library.Options) do
-            self:RegisterOption(Key, Option)
-        end
-    end
-
-    if self.Library.Labels then
-        for Key, Label in pairs(self.Library.Labels) do
-            if Label.Type == "Input" then
-                self:RegisterInput(Key, Label)
+        local KeybindMenu = Library.KeybindMenu
+        if KeybindMenu then
+            if KeybindMenu.SetCollapsed then
+                KeybindMenu:SetCollapsed(KeybindFrameData.collapsed == true)
             end
-        end
-    end
 
-    return self
-end
+            if typeof(KeybindFrameData.hidden) == "table" then
+                for Index, Option in Library.Options do
+                    if Option.Type ~= "KeyPicker" or Option.NoUI == true or not Option.SetMenuVisibility then
+                        continue
+                    end
 
-function ConfigManager:GetConfig()
-    self:Refresh()
-
-    local Config = {
-        Toggles = {},
-        Options = {},
-        Inputs = {},
-        Sliders = {},
-    }
-
-    for Key, Toggle in pairs(self.Parser.Toggles) do
-        if Toggle.GetValue then
-            local Success, Value = pcall(function()
-                return Toggle:GetValue()
-            end)
-
-            if Success then
-                Config.Toggles[Key] = Value
+                    Option:SetMenuVisibility(KeybindFrameData.hidden[Index] ~= true)
+                end
             end
-        elseif Toggle.Value ~= nil then
-            Config.Toggles[Key] = Toggle.Value
-        end
-    end
 
-    for Key, Option in pairs(self.Parser.Options) do
-        if Option.GetValue then
-            local Success, Value = pcall(function()
-                return Option:GetValue()
-            end)
-
-            if Success then
-                Config.Options[Key] = Value
+            local SettingsPosition = SpecialValueParser.UDim2.Decode(KeybindFrameData.settingsPosition)
+            if SettingsPosition and KeybindMenu.SettingsFrame then
+                KeybindMenu.SettingsFrame.Position = SettingsPosition
             end
-        elseif Option.Value ~= nil then
-            Config.Options[Key] = Option.Value
+            KeybindMenu:SetSettingsOpen(false)
         end
     end
 
-    for Key, Input in pairs(self.Parser.Inputs) do
-        if Input.Box and Input.Box.Text ~= nil then
-            Config.Inputs[Key] = tostring(Input.Box.Text)
-        elseif Input.GetValue then
-            local Success, Value = pcall(function()
-                return Input:GetValue()
-            end)
+    --// Elements
+    for _, Option in Decoded.objects do
+        if not Option.type then continue end
+        if IgnoreIndexes[Option.idx] then continue end
 
-            if Success then
-                Config.Inputs[Key] = Value
-            end
-        elseif Input.Value ~= nil then
-            Config.Inputs[Key] = Input.Value
-        end
-    end
+        local Parser = ElementParser[Option.type]
+        if not Parser then continue end
 
-    for Key, Slider in pairs(self.Parser.Sliders) do
-        if Slider.GetValue then
-            local Success, Value = pcall(function()
-                return Slider:GetValue()
-            end)
-
-            if Success then
-                Config.Sliders[Key] = Value
-            end
-        elseif Slider.Value ~= nil then
-            Config.Sliders[Key] = Slider.Value
-        end
-    end
-
-    return Config
-end
-
-function ConfigManager:LoadData(Config)
-    if type(Config) ~= "table" then
-        return false
-    end
-
-    self:Refresh()
-
-    if type(Config.Toggles) == "table" then
-        for Key, Value in pairs(Config.Toggles) do
-            local Toggle = self.Parser.Toggles[Key]
-
-            if Toggle and Toggle.SetValue then
-                pcall(function()
-                    Toggle:SetValue(Value == true)
-                end)
-            end
-        end
-    end
-
-    if type(Config.Options) == "table" then
-        for Key, Value in pairs(Config.Options) do
-            local Option = self.Parser.Options[Key]
-
-            if Option and Option.SetValue then
-                pcall(function()
-                    Option:SetValue(Value)
-                end)
-            end
-        end
-    end
-
-    if type(Config.Inputs) == "table" then
-        for Key, Value in pairs(Config.Inputs) do
-            local Input = self.Parser.Inputs[Key]
-
-            if Input and Input.SetValue then
-                pcall(function()
-                    Input:SetValue(Value)
-                end)
-            end
-        end
-    end
-
-    if type(Config.Sliders) == "table" then
-        for Key, Value in pairs(Config.Sliders) do
-            local Slider = self.Parser.Sliders[Key]
-
-            if Slider and Slider.SetValue then
-                pcall(function()
-                    Slider:SetValue(Value)
-                end)
-            end
-        end
+        task.defer(Parser.Load, Option.idx, Option)
     end
 
     return true
 end
 
-function ConfigManager:Save(Name)
-    if not CanUseFileSystem() then
-        if self.Library and self.Library.Notify then
-            self.Library:Notify({
-                Title = "MoonHub",
-                Description = "Config sistemi bu executor'da desteklenmiyor.",
-                Time = 4,
-            })
-        end
-        return false
+function SaveManager:Load(ConfigName: string): (boolean, string?)
+    if IsStringEmpty(ConfigName) then
+        return false, "No config is selected"
     end
 
-    Name = CleanName(Name)
-
-    if not EnsureFolder(self.Folder) then
-        return false
+    local ConfigPath = GetConfigPath(ConfigName)
+    if ConfigPath == false or not isfile(ConfigPath) then
+        return false, "Config file does not exist"
     end
 
-    local Config = self:GetConfig()
-    Config.Version = 1
-    Config.Name = Name
-
-    local Encoded = Encode(Config)
-    if not Encoded then
-        if self.Library and self.Library.Notify then
-            self.Library:Notify({
-                Title = "MoonHub",
-                Description = "Config kaydedilemedi.",
-                Time = 4,
-            })
-        end
-        return false
+    local SuccessRead, Content = pcall(readfile, ConfigPath)
+    if not SuccessRead then
+        return false, "Failed to read config file"
     end
 
-    local Path = GetConfigPath(Name)
-    local Success = pcall(function()
-        writefile(Path, Encoded)
-    end)
+    return SaveManager:LoadJSON(Content)
+end
 
-    if not Success then
-        if self.Library and self.Library.Notify then
-            self.Library:Notify({
-                Title = "MoonHub",
-                Description = "Config kaydedilemedi: " .. Name,
-                Time = 4,
-            })
-        end
-        return false
+function SaveManager:Delete(ConfigName: string): (boolean | string?)
+    if IsStringEmpty(ConfigName) then
+        return false, "No config is selected"
     end
 
-    self.CurrentConfig = Name
+    local ConfigPath = GetConfigPath(ConfigName)
+    if ConfigPath == false or not isfile(ConfigPath) then
+        return false, "Config file does not exist"
+    end
 
-    if self.Library and self.Library.Notify then
-        self.Library:Notify({
-            Title = "MoonHub",
-            Description = "Config kaydedildi: " .. Name,
-            Time = 3,
-        })
+    local SuccessDelete, ErrorMessage = pcall(delfile, ConfigPath)
+    if not SuccessDelete then
+        return false, "Failed to delete config file: " .. tostring(ErrorMessage)
+    end
+
+    if ConfigName == SaveManager.AutoloadConfig then
+        SaveManager:DeleteAutoLoadConfig()
     end
 
     return true
 end
 
-function ConfigManager:Load(Name)
-    if not CanUseFileSystem() then
-        if self.Library and self.Library.Notify then
-            self.Library:Notify({
-                Title = "MoonHub",
-                Description = "Config sistemi bu executor'da desteklenmiyor.",
-                Time = 4,
-            })
-        end
-        return false
+--// Auto Load Config \\--
+function SaveManager:GetAutoloadConfig(): (string, boolean, string?)
+    SaveManager:CheckFolderTree()
+
+    local AutoloadPath = GetAutoloadPath()
+    if AutoloadPath == false then
+        return "none", false, "Invalid path provided"
     end
 
-    Name = CleanName(Name)
-    local Path = GetConfigPath(Name)
-
-    if not isfile(Path) then
-        if self.Library and self.Library.Notify then
-            self.Library:Notify({
-                Title = "MoonHub",
-                Description = "Config bulunamadı: " .. Name,
-                Time = 4,
-            })
-        end
-        return false
+    if not isfile(AutoloadPath) then
+        return "none", false, "Autoload config is not set"
     end
 
-    local Success, Raw = pcall(function()
-        return readfile(Path)
-    end)
-
-    if not Success then
-        return false
+    local SuccessRead, AutoloadConfigName = pcall(readfile, AutoloadPath)
+    if not (SuccessRead and typeof(AutoloadConfigName) == "string") then
+        return "none", false, AutoloadConfigName
     end
 
-    local Config = Decode(Raw)
-    if not Config then
-        if self.Library and self.Library.Notify then
-            self.Library:Notify({
-                Title = "MoonHub",
-                Description = "Config okunamadı: " .. Name,
-                Time = 4,
-            })
-        end
-        return false
+    local ConfigExists = DoesConfigExist(AutoloadConfigName)
+    if not ConfigExists then
+        return "none", false, "Config file not found"
     end
 
-    local Applied = self:LoadData(Config)
-
-    if Applied then
-        self.CurrentConfig = Name
-
-        if self.Library and self.Library.Notify then
-            self.Library:Notify({
-                Title = "MoonHub",
-                Description = "Config yüklendi: " .. Name,
-                Time = 3,
-            })
-        end
-    end
-
-    return Applied
+    SaveManager.AutoloadConfig = AutoloadConfigName
+    return AutoloadConfigName, true
 end
 
-function ConfigManager:Delete(Name)
-    if not CanUseFileSystem() then
-        return false
+function SaveManager:SaveAutoloadConfig(ConfigName: string): (boolean, string?)
+    if IsStringEmpty(ConfigName) then
+        return false, "No config is selected"
     end
 
-    Name = CleanName(Name)
-    local Path = GetConfigPath(Name)
+    SaveManager:CheckFolderTree()
 
-    if not isfile(Path) then
-        return false
+    local AutoloadPath = GetAutoloadPath()
+    if AutoloadPath == false then
+        return false, "Invalid path provided"
     end
 
-    local Success = pcall(function()
-        delfile(Path)
-    end)
-
-    if Success then
-        if self.CurrentConfig == Name then
-            self.CurrentConfig = "Default"
-        end
-
-        if self.Library and self.Library.Notify then
-            self.Library:Notify({
-                Title = "MoonHub",
-                Description = "Config silindi: " .. Name,
-                Time = 3,
-            })
-        end
-
-        return true
+    if not DoesConfigExist(ConfigName) then
+        return false, "Config does not exist"
     end
 
-    return false
+    local SuccessWrite, ErrorMessage = pcall(writefile, AutoloadPath, ConfigName)
+    if not SuccessWrite then
+        return false, ErrorMessage
+    end
+
+    SaveManager.AutoloadConfig = ConfigName
+    return true
 end
 
-function ConfigManager:Exists(Name)
-    if not CanUseFileSystem() then
-        return false
-    end
-
-    return isfile(GetConfigPath(CleanName(Name)))
-end
-
-function ConfigManager:AllConfigs()
-    if not CanUseFileSystem() then
-        return {}
-    end
-
-    if not EnsureFolder(self.Folder) then
-        return {}
-    end
-
-    if type(listfiles) ~= "function" then
-        return {}
-    end
-
-    local Success, Result = pcall(function()
-        return listfiles(self.Folder)
-    end)
-
-    if not Success or type(Result) ~= "table" then
-        return {}
-    end
-
-    local Files = {}
-    local Seen = {}
-
-    for _, Path in ipairs(Result) do
-        if type(Path) == "string"
-            and string.sub(Path, -#self.ConfigExtension) == self.ConfigExtension then
-
-            local FileName = string.match(Path, "([^/\\]+)$")
-
-            if FileName then
-                FileName = string.sub(
-                    FileName,
-                    1,
-                    #FileName - #self.ConfigExtension
-                )
-
-                if FileName ~= "" and not Seen[FileName] then
-                    Seen[FileName] = true
-                    table.insert(Files, FileName)
-                end
-            end
-        end
-    end
-
-    table.sort(Files, function(A, B)
-        return string.lower(A) < string.lower(B)
-    end)
-
-    return Files
-end
-
-function ConfigManager:BuildConfigSection(Tab)
-    if not Tab then
-        return nil
-    end
-
-    local Groupbox = Tab:AddLeftGroupbox("Configuration")
-    local SavedConfigsDropdown
-    local ConfigInput
-
-    local function GetInputName()
-        local Name = ""
-
-        if ConfigInput and ConfigInput.Box then
-            Name = ConfigInput.Box.Text or ""
-        elseif ConfigInput and ConfigInput.Value then
-            Name = ConfigInput.Value
+function SaveManager:LoadAutoloadConfig()
+    local ConfigName, Success, FetchErrorMessage = SaveManager:GetAutoloadConfig()
+    if not Success or FetchErrorMessage then
+        if FetchErrorMessage ~= "Autoload config is not set" then
+            SaveManager.Library:Notify(string.format("Failed to load autoload config: %s", FetchErrorMessage))
         end
 
-        Name = CleanName(Name)
-
-        if Name == "Default" and self.CurrentConfig ~= "Default" then
-            local Current = CleanName(self.CurrentConfig)
-            if Current ~= "Default" then
-                return Current
-            end
-        end
-
-        return Name
-    end
-
-    local function SetInputName(Name)
-        Name = CleanName(Name)
-        self.CurrentConfig = Name
-
-        if ConfigInput and ConfigInput.SetValue then
-            pcall(function()
-                ConfigInput:SetValue(Name)
-            end)
-        elseif ConfigInput and ConfigInput.Box then
-            ConfigInput.Box.Text = Name
-            ConfigInput.Value = Name
-        end
-    end
-
-    local function GetSelectedConfig()
-        if SavedConfigsDropdown and SavedConfigsDropdown.GetValue then
-            local Success, Value = pcall(function()
-                return SavedConfigsDropdown:GetValue()
-            end)
-
-            if Success and Value
-                and tostring(Value) ~= ""
-                and Value ~= "No saved configs" then
-                return CleanName(Value)
-            end
-        end
-
-        return CleanName(self.CurrentConfig)
-    end
-
-    local function RefreshSavedConfigs(SelectedName)
-        local ConfigNames = self:AllConfigs()
-        local Current = CleanName(SelectedName or self.CurrentConfig)
-        local DefaultIndex = 1
-
-        for Index, Name in ipairs(ConfigNames) do
-            if Name == Current then
-                DefaultIndex = Index
-                break
-            end
-        end
-
-        if #ConfigNames == 0 then
-            ConfigNames = { "No saved configs" }
-            DefaultIndex = 1
-        end
-
-        if SavedConfigsDropdown and SavedConfigsDropdown.SetValues then
-            SavedConfigsDropdown:SetValues(ConfigNames, DefaultIndex)
-            return
-        end
-
-        SavedConfigsDropdown = Groupbox:AddDropdown("SavedConfigs", {
-            Text = "Saved Configs",
-            Values = ConfigNames,
-            Default = DefaultIndex,
-            Callback = function(Value)
-                if Value == "No saved configs" then
-                    return
-                end
-
-                SetInputName(Value)
-            end,
-        })
-    end
-
-    ConfigInput = Groupbox:AddInput("ConfigName", {
-        Text = "Config Name",
-        Default = self.CurrentConfig or "Default",
-        Placeholder = "Config name...",
-        ClearTextOnFocus = false,
-        Callback = function(Value)
-            local Name = CleanName(Value)
-            self.CurrentConfig = Name
-        end,
-    })
-
-    RefreshSavedConfigs()
-
-    Groupbox:AddButton("SaveConfig", {
-        Text = "Save Config",
-        Callback = function()
-            local Name = GetInputName()
-
-            if self:Save(Name) then
-                SetInputName(Name)
-                RefreshSavedConfigs(Name)
-            end
-        end,
-    })
-
-    Groupbox:AddButton("OverwriteConfig", {
-        Text = "Overwrite Config",
-        Callback = function()
-            local Selected = GetSelectedConfig()
-
-            if Selected == "Default" and not self:Exists(Selected) then
-                if self.Library and self.Library.Notify then
-                    self.Library:Notify({
-                        Title = "MoonHub",
-                        Description = "Overwrite için kayıtlı bir config seç.",
-                        Time = 3,
-                    })
-                end
-                return
-            end
-
-            if self:Save(Selected) then
-                SetInputName(Selected)
-                RefreshSavedConfigs(Selected)
-            end
-        end,
-    })
-
-    Groupbox:AddButton("LoadConfig", {
-        Text = "Load Config",
-        Callback = function()
-            local Name = GetSelectedConfig()
-
-            if self:Load(Name) then
-                SetInputName(Name)
-                RefreshSavedConfigs(Name)
-            end
-        end,
-    })
-
-    Groupbox:AddButton("DeleteConfig", {
-        Text = "Delete Config",
-        Callback = function()
-            local Name = GetSelectedConfig()
-
-            if Name == "No saved configs" then
-                return
-            end
-
-            if self:Delete(Name) then
-                local ConfigNames = self:AllConfigs()
-                local NextName = ConfigNames[1] or "Default"
-
-                SetInputName(NextName)
-                RefreshSavedConfigs(NextName)
-            end
-        end,
-    })
-
-    return Groupbox
-end
-
-function ConfigManager:EnableAutoSave(Name, Interval)
-    self.AutoSave = true
-    self.AutoSaveName = CleanName(Name or "Default")
-    self.AutoSaveInterval = tonumber(Interval) or 60
-
-    if self._AutoSaveRunning then
         return
     end
 
-    self._AutoSaveRunning = true
-
-    task.spawn(function()
-        while self.AutoSave do
-            task.wait(math.max(self.AutoSaveInterval, 5))
-
-            if self.AutoSave then
-                self:Save(self.AutoSaveName)
-            end
-        end
-
-        self._AutoSaveRunning = false
-    end)
-end
-
-function ConfigManager:DisableAutoSave()
-    self.AutoSave = false
-end
-
-function ConfigManager:SetCurrentConfig(Name)
-    self.CurrentConfig = CleanName(Name)
-    return self.CurrentConfig
-end
-
-function ConfigManager:GetCurrentConfig()
-    return self.CurrentConfig
-end
-
-function ConfigManager:Init(Library, Folder)
-    if Library then
-        self:SetLibrary(Library)
+    local SuccessLoad, LoadErrorMessage = SaveManager:Load(ConfigName)
+    if not SuccessLoad then
+        SaveManager.Library:Notify(string.format("Failed to load autoload config: %s", LoadErrorMessage))
+        return
     end
 
-    self:SetFolder(Folder or "MoonHub")
-    self:Refresh()
-
-    return self
+    SaveManager.Library:Notify(string.format("Successfully loaded autoload config %q", ConfigName))
 end
 
-return ConfigManager
+function SaveManager:DeleteAutoLoadConfig(): (boolean, string?)
+    SaveManager:CheckFolderTree()
+
+    local AutoloadPath = GetAutoloadPath()
+    if AutoloadPath == false then
+        return false, "Invalid path provided"
+    end
+
+    if not isfile(AutoloadPath) then
+        return false, "Autoload config is not set"
+    end
+
+    local SuccessDelete, ErrorMessage = pcall(delfile, AutoloadPath)
+    if not SuccessDelete then
+        return false, ErrorMessage
+    end
+
+    SaveManager.AutoloadConfig = nil
+    return true
+end
+
+--// GUI \\--
+local function ShowDialog(
+    Condition: () -> boolean,
+
+    Index: string, 
+    Title: string, 
+    Description: string,
+
+    DestructiveText: string,
+    DestructiveAction: () -> nil
+)
+    if Condition() == false then
+        return DestructiveAction()
+    end
+
+    return SaveManager.Library.Window:AddDialog(Index, {
+        Title = Title,
+        Description = Description,
+        AutoDismiss = false,
+
+        FooterButtons = {
+            Cancel = {
+                Title = "Cancel",
+                Variant = "Ghost",
+                Order = 1,
+                Callback = function(Dialog)
+                    Dialog:Dismiss()
+                end
+            },
+
+            DestructiveAction = {
+                Title = DestructiveText,
+                Variant = "Destructive",
+                Order = 2,
+                Callback = function(Dialog)
+                    Dialog:Dismiss()
+                    DestructiveAction()
+                end
+            }
+        }
+    })
+end
+
+function SaveManager:BuildConfigSection(Tab: any, IconName: string)
+    assert(SaveManager.Library, "Library is not set, call SaveManager:SetLibrary(Library) first.")
+    local ConfigurationBox = Tab:AddGroupbox({
+        Side = "Right",
+        Name = "Configuration",
+        IconName = IconName or "folder-cog",
+    })
+
+    local ConfigNameInput, ConfigList, ConfigJSONInput, AutoloadConfigLabel
+    local function RefreshList()
+        ConfigList:SetValues(SaveManager:RefreshConfigList())
+        ConfigList:SetValue(nil)
+    end
+
+    local function RefreshAutoloadConfigLabel()
+        local AutoloadConfigName, _Success, _ErrorMessage = SaveManager:GetAutoloadConfig()
+
+        AutoloadConfigLabel:SetText(string.format("Current autoload config: %s", AutoloadConfigName))
+        if ConfigList then RefreshList() end
+    end
+
+    --// Create
+    ConfigurationBox:AddInput("SaveManager_ConfigName", {
+        Text = "Config name"
+    })
+
+    ConfigurationBox:AddButton("Create config", function()
+        local ConfigName = ConfigNameInput.Value
+        if IsStringEmpty(ConfigName) then
+            SaveManager.Library:Notify("Configuration name cannot be empty.")
+            return
+        end
+
+        if string.lower(ConfigName) == "autoload" then
+            SaveManager.Library:Notify("Invalid config name provided.")
+            return
+        end
+        
+        ShowDialog(
+            function(): boolean
+                return DoesConfigExist(ConfigName)
+            end,
+
+            "SaveManager_CreateConfig",
+            "Config already exists",
+            string.format("A config named %q already exists. Overwriting will replace it with your current settings.", ConfigName),
+
+            "Overwrite",
+            function()
+                local Success, ErrorMessage = SaveManager:Save(ConfigName)
+                if not Success then
+                    SaveManager.Library:Notify(string.format("Failed to create config %q: %s", ConfigName, ErrorMessage))
+                    return
+                end
+
+                SaveManager.Library:Notify(string.format("Successfully created config %q", ConfigName))
+                RefreshList()
+            end
+        )
+    end)
+
+    ConfigurationBox:AddDivider()
+
+    --// Manage
+    ConfigurationBox:AddDropdown("SaveManager_ConfigList", {
+        Text = "Config list",
+
+        Values = SaveManager:RefreshConfigList(),
+        AllowNull = true,
+        Multi = false,
+
+        FormatDisplayValue = function(Value: any)
+            if Value == SaveManager.AutoloadConfig then
+                return string.format("%s (autoload)", Value)
+            end
+
+            return Value
+        end,
+        FormatListValue = function(Value: any)
+            if Value == SaveManager.AutoloadConfig then
+                return string.format("%s (autoload)", Value)
+            end
+
+            return Value
+        end
+    })
+
+    ConfigurationBox:AddButton({
+        Text = "Load config",
+        DoubleClick = false,
+
+        Func = function()
+            local ConfigName = ConfigList.Value
+            if IsStringEmpty(ConfigName) then
+                SaveManager.Library:Notify("Please select a config first.")
+                return
+            end
+
+            ShowDialog(
+                function(): boolean
+                    return true --// Always show
+                end,
+
+                "SaveManager_LoadConfig",
+                "Load config",
+                string.format("Are you sure you want to load %q? Your current settings will be overwritten.", ConfigName),
+
+                "Load",
+                function()
+                    local Success, ErrorMessage = SaveManager:Load(ConfigName)
+                    if not Success then
+                        SaveManager.Library:Notify(string.format("Failed to load config %q: %s", ConfigName, ErrorMessage))
+                        return
+                    end
+
+                    SaveManager.Library:Notify(string.format("Successfully loaded config %q", ConfigName))
+                end
+            )
+        end
+    })
+    
+    ConfigurationBox:AddButton({
+        Text = "Overwrite config",
+        DoubleClick = false,
+
+        Func = function()
+            local ConfigName = ConfigList.Value
+            if IsStringEmpty(ConfigName) then
+                SaveManager.Library:Notify("Please select a config first.")
+                return
+            end
+
+            ShowDialog(
+                function(): boolean
+                    return true --// Always show
+                end,
+
+                "SaveManager_OverwriteConfig",
+                "Overwrite config",
+                string.format("Are you sure you want to overwrite %q with your current settings? This cannot be undone.", ConfigName),
+
+                "Overwrite",
+                function()
+                    local Success, ErrorMessage = SaveManager:Save(ConfigName)
+                    if not Success then
+                        SaveManager.Library:Notify(string.format("Failed to overwrite config %q: %s", ConfigName, ErrorMessage))
+                        return
+                    end
+
+                    SaveManager.Library:Notify(string.format("Successfully overwrote config %q", ConfigName))
+                end
+            )
+        end
+    })
+
+    ConfigurationBox:AddButton({
+        Text = "Delete config",
+        DoubleClick = false,
+
+        Func = function()
+            local ConfigName = ConfigList.Value
+            if IsStringEmpty(ConfigName) then
+                SaveManager.Library:Notify("Please select a config first.")
+                return
+            end
+
+            ShowDialog(
+                function(): boolean
+                    return true --// Always show
+                end,
+
+                "SaveManager_DeleteConfig",
+                "Delete config",
+                string.format("Are you sure you want to delete %q? This cannot be undone.", ConfigName),
+                
+                "Delete",
+                function()
+                    local Success, ErrorMessage = SaveManager:Delete(ConfigName)
+                    if not Success then
+                        SaveManager.Library:Notify(string.format("Failed to delete config %q: %s", ConfigName, ErrorMessage))
+                        return
+                    end
+
+                    SaveManager.Library:Notify(string.format("Successfully deleted config %q", ConfigName))
+                    RefreshAutoloadConfigLabel()
+                end
+            )
+        end
+    })
+
+    ConfigurationBox:AddButton("Refresh list", RefreshList)
+
+    --// Autoload Config
+    ConfigurationBox:AddButton({
+        Text = "Set as autoload",
+        DoubleClick = false,
+
+        Func = function()
+            local ConfigName = ConfigList.Value
+            if IsStringEmpty(ConfigName) then
+                SaveManager.Library:Notify("Please select a config first.")
+                return
+            end
+
+            local Success, ErrorMessage = SaveManager:SaveAutoloadConfig(ConfigName)
+            if not Success then
+                SaveManager.Library:Notify(string.format("Failed to set autoload config %q: %s", ConfigName, ErrorMessage))
+                return
+            end
+
+            SaveManager.Library:Notify(string.format("Successfully set autoload config to %q", ConfigName))
+            RefreshAutoloadConfigLabel()
+        end
+    })
+
+    ConfigurationBox:AddButton({
+        Text = "Reset autoload",
+        DoubleClick = false,
+
+        Func = function()
+            ShowDialog(
+                function(): boolean
+                    return true --// Always show
+                end,
+
+                "SaveManager_ResetAutoload",
+                "Reset autoload config",
+                "Are you sure you want to clear the autoload config? No config will be loaded automatically on next launch.",
+                
+                "Reset",
+                function()
+                    local Success, ErrorMessage = SaveManager:DeleteAutoLoadConfig()
+                    if not Success then
+                        SaveManager.Library:Notify(string.format("Failed to reset autoload config: %s", ErrorMessage))
+                        return
+                    end
+
+                    SaveManager.Library:Notify("Successfully reset autoload config.")
+                    RefreshAutoloadConfigLabel()
+                end
+            )
+        end
+    })
+
+    AutoloadConfigLabel = ConfigurationBox:AddLabel("Current autoload config: ...", true);
+
+    ConfigurationBox:AddDivider()
+
+    --// Import & Export
+    ConfigurationBox:AddInput("SaveManager_JSON", {
+        Text = "Config JSON"
+    })
+
+    ConfigurationBox:AddButton("Import config", function()
+        local ConfigJSON = ConfigJSONInput.Value
+        if IsStringEmpty(ConfigJSON) then
+            SaveManager.Library:Notify("Configuration JSON cannot be empty")
+            return
+        end
+
+        ShowDialog(
+            function(): boolean
+                return true --// Always show
+            end,
+
+            "SaveManager_ImportConfig",
+            "Import config",
+            "Are you sure you want to import this configuration? Your current settings will be overwritten.",
+
+            "Import",
+            function()
+                local Success, ErrorMessage = SaveManager:LoadJSON(ConfigJSON)
+                if not Success then
+                    SaveManager.Library:Notify(string.format("Failed to import config: %s", ErrorMessage))
+                    return
+                end
+
+                SaveManager.Library:Notify("Successfully imported config")
+            end
+        )
+    end)
+
+    ConfigurationBox:AddButton("Export current config", function()
+        local EncodedData, Success, ErrorMessage = SaveManager:SaveJSON()
+        if not Success  then
+            SaveManager.Library:Notify(ErrorMessage)
+            return
+        end
+
+        ConfigJSONInput:SetValue(EncodedData)
+        if setclipboard then
+            setclipboard(EncodedData)
+            SaveManager.Library:Notify("Copied config to your clipboard")
+        end
+    end)
+
+    --// Set variables
+    ConfigNameInput, ConfigList, ConfigJSONInput =
+        SaveManager.Library.Options.SaveManager_ConfigName, 
+        SaveManager.Library.Options.SaveManager_ConfigList,
+        SaveManager.Library.Options.SaveManager_JSON;
+
+    --// Refresh
+    RefreshAutoloadConfigLabel()
+    SaveManager:SetIgnoreIndexes({ "SaveManager_ConfigList", "SaveManager_ConfigName", "SaveManager_JSON" })
+
+    return ConfigurationBox
+end
+
+SaveManager:BuildFolderTree()
+return SaveManager
